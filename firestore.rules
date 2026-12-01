@@ -76,7 +76,23 @@ service cloud.firestore {
 
     match /artifacts/{appId}/public/data/inventory/{itemId} {
       allow read: if hasActiveRole(appId);
-      allow create, delete: if isAdmin(appId);
+      allow create: if isAdmin(appId)
+        || (isWarehouse(appId)
+          && request.resource.data.keys().hasOnly([
+            'partNumber', 'name', 'size', 'category', 'material', 'spec',
+            'color', 'remarks', 'quantity', 'safetyStock', 'reservedQuantity',
+            'photo', 'photos', 'lastUpdated', 'lastEditor'
+          ])
+          && request.resource.data.partNumber is string
+          && request.resource.data.partNumber.size() > 0
+          && request.resource.data.name is string
+          && request.resource.data.name.size() > 0
+          && request.resource.data.quantity is int
+          && request.resource.data.quantity >= 0
+          && reservedQuantity(request.resource.data) >= 0
+          && reservedQuantity(request.resource.data) <= request.resource.data.quantity
+          && request.resource.data.lastEditor == request.auth.token.email);
+      allow delete: if isAdmin(appId);
       allow update: if isAdmin(appId)
         || (isWarehouse(appId)
           && request.resource.data.diff(resource.data).affectedKeys()

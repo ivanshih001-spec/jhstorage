@@ -1265,7 +1265,8 @@ function NavButton({ active, onClick, icon, label }) {
 // --- 入庫與出庫共用表單 ---
 function TransactionForm({ mode, inventory, categories, onSave, currentUser }) {
   const [formPartNumber, setFormPartNumber] = useState(''); 
-  const [selectedAttr, setSelectedAttr] = useState({ size: '', category: '', material: '', spec: '', color: '' });
+  const [selectedAttr, setSelectedAttr] = useState({ size: '', category: '', material: '', spec: '', color: '', remarks: '' });
+  const [managedCategories, setManagedCategories] = useState(categories);
   const [quantity, setQuantity] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [nameError, setNameError] = useState('');
@@ -1275,16 +1276,46 @@ function TransactionForm({ mode, inventory, categories, onSave, currentUser }) {
     return inventory.filter(i => i.partNumber?.toLowerCase() === formPartNumber.trim().toLowerCase());
   }, [formPartNumber, inventory]);
 
+  const partNumberOptions = useMemo(() => (
+    [...new Set(inventory.map((item) => item.partNumber?.trim()).filter(Boolean))]
+      .sort((a, b) => a.localeCompare(b, 'zh-Hant', { numeric: true }))
+  ), [inventory]);
+
+  useEffect(() => {
+    let isCancelled = false;
+    const folder = (matchingVariants[0]?.partNumber?.[0] || '').toUpperCase();
+    const variantCategories = matchingVariants.map((item) => item.category).filter(Boolean);
+
+    if (!folder) {
+      setManagedCategories(Array.from(new Set([...categories, ...variantCategories])));
+      return undefined;
+    }
+
+    getDoc(doc(db, 'artifacts', appId, 'public', 'data', 'settings', `categories_${folder}`))
+      .then((snapshot) => {
+        if (isCancelled) return;
+        const folderCategories = snapshot.exists() ? (snapshot.data().list || []) : [];
+        setManagedCategories(Array.from(new Set([...categories, ...folderCategories, ...variantCategories])).filter(Boolean));
+      })
+      .catch((error) => {
+        console.error(`讀取 ${folder} 分類管理失敗：`, error);
+        if (!isCancelled) setManagedCategories(Array.from(new Set([...categories, ...variantCategories])).filter(Boolean));
+      });
+
+    return () => { isCancelled = true; };
+  }, [categories, matchingVariants]);
+
   const options = useMemo(() => {
     return {
       sizes: [...new Set(matchingVariants.map(i => i.size || ''))],
-      // 入庫/出庫時，分類建議使用所有已知的分類 (或該產品的分類)
-      categories: [...new Set(matchingVariants.map(i => i.category))],
+      categories: managedCategories,
       materials: [...new Set(matchingVariants.map(i => i.material))],
       specs: [...new Set(matchingVariants.map(i => i.spec || ''))],
-      colors: [...new Set(matchingVariants.map(i => i.color))]
+      colors: [...new Set(inventory.map(i => i.color).filter(Boolean))]
+        .sort((a, b) => a.localeCompare(b, 'zh-Hant', { numeric: true })),
+      remarks: [...new Set(matchingVariants.map(i => i.remarks || ''))]
     };
-  }, [matchingVariants]);
+  }, [inventory, managedCategories, matchingVariants]);
 
   const targetItem = useMemo(() => {
     return matchingVariants.find(i => 
@@ -1292,7 +1323,8 @@ function TransactionForm({ mode, inventory, categories, onSave, currentUser }) {
       i.category === selectedAttr.category &&
       i.material === selectedAttr.material &&
       (i.spec || '') === selectedAttr.spec &&
-      i.color === selectedAttr.color
+      i.color === selectedAttr.color &&
+      (i.remarks || '') === selectedAttr.remarks
     );
   }, [matchingVariants, selectedAttr]);
 
@@ -1313,7 +1345,7 @@ function TransactionForm({ mode, inventory, categories, onSave, currentUser }) {
   const handlePartNumberChange = (val) => {
     setFormPartNumber(val);
     setNameError('');
-    setSelectedAttr({ size: '', category: '', material: '', spec: '', color: '' });
+    setSelectedAttr({ size: '', category: '', material: '', spec: '', color: '', remarks: '' });
     
     if (!val.trim()) return;
 
@@ -1325,15 +1357,18 @@ function TransactionForm({ mode, inventory, categories, onSave, currentUser }) {
 
   useEffect(() => {
     if (matchingVariants.length > 0) {
+      const variantCategories = [...new Set(matchingVariants.map(i => i.category).filter(Boolean))];
+      const variantColors = [...new Set(matchingVariants.map(i => i.color).filter(Boolean))];
       setSelectedAttr(prev => ({
         size: options.sizes.length === 1 ? options.sizes[0] : prev.size,
-        category: options.categories.length > 0 ? options.categories[0] : '',
+        category: variantCategories.length === 1 ? variantCategories[0] : prev.category,
         material: options.materials.length === 1 ? options.materials[0] : prev.material,
         spec: options.specs.length === 1 ? options.specs[0] : prev.spec,
-        color: options.colors.length === 1 ? options.colors[0] : prev.color,
+        color: variantColors.length === 1 ? variantColors[0] : prev.color,
+        remarks: options.remarks.length === 1 ? options.remarks[0] : prev.remarks,
       }));
     }
-  }, [matchingVariants.length, options]);
+  }, [matchingVariants, options]);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -1384,7 +1419,7 @@ function TransactionForm({ mode, inventory, categories, onSave, currentUser }) {
         onSave('success', `已${mode === 'inbound' ? '入庫' : '出庫'}並更新庫存`);
         setQuantity(''); 
         setFormPartNumber('');
-        setSelectedAttr({ size: '', category: '', material: '', spec: '', color: '' });
+        setSelectedAttr({ size: '', category: '', material: '', spec: '', color: '', remarks: '' });
       } else {
         onSave('error', '請完整選擇規格');
       }
@@ -1414,11 +1449,15 @@ function TransactionForm({ mode, inventory, categories, onSave, currentUser }) {
         <div className="relative">
           <input 
             type="text" 
+            list="transaction-part-number-options"
             value={formPartNumber} 
             onChange={e => handlePartNumberChange(e.target.value)} 
             placeholder="輸入料號 (如: A001)" 
             className={`w-full p-3 bg-slate-50 border rounded-xl focus:ring-2 focus:outline-none transition-colors ${nameError ? 'border-red-300 focus:ring-red-200 bg-red-50' : 'border-slate-200 focus:ring-indigo-500'}`} 
           />
+          <datalist id="transaction-part-number-options">
+            {partNumberOptions.map((partNumber) => <option key={partNumber} value={partNumber} />)}
+          </datalist>
           {matchingVariants.length > 0 && !nameError && (
              <div className="absolute right-3 top-3.5 text-green-500"><CheckCircle size={16}/></div>
           )}
@@ -1475,7 +1514,7 @@ function TransactionForm({ mode, inventory, categories, onSave, currentUser }) {
                   onChange={e => handleAttrChange('category', e.target.value)} 
                   className="w-full p-2.5 bg-white border border-slate-200 rounded-lg focus:ring-2 focus:ring-indigo-500 outline-none"
                 >
-                  {/* 只顯示該產品實際擁有的分類 */}
+                  <option value="">請選擇</option>
                   {options.categories.map((opt, i) => <option key={i} value={opt}>{opt}</option>)}
                 </select>
               </div>
@@ -1518,6 +1557,19 @@ function TransactionForm({ mode, inventory, categories, onSave, currentUser }) {
                 {options.colors.map((opt, i) => <option key={i} value={opt}>{opt}</option>)}
               </select>
            </div>
+
+           <div>
+              <label className="block text-xs font-bold text-slate-500 mb-1">備註</label>
+              <select
+                value={selectedAttr.remarks}
+                onChange={e => handleAttrChange('remarks', e.target.value)}
+                className="w-full p-2.5 bg-white border border-slate-200 rounded-lg focus:ring-2 focus:ring-indigo-500 outline-none"
+              >
+                {options.remarks.length > 1 && <option value="">請選擇</option>}
+                {options.remarks.map((opt, i) => <option key={i} value={opt}>{opt || '(無備註)'}</option>)}
+              </select>
+              <p className="mt-1 text-[10px] text-slate-400">請依備註確認要入庫或出庫的品項。</p>
+           </div>
         </div>
       )}
 
@@ -1526,7 +1578,7 @@ function TransactionForm({ mode, inventory, categories, onSave, currentUser }) {
         <input type="number" value={quantity} onChange={e => setQuantity(e.target.value)} placeholder="0" className="w-full p-3 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-indigo-500 outline-none" />
       </div>
 
-      <button disabled={isSubmitting || !!nameError || (matchingVariants.length > 0 && !selectedAttr.material)} className={`w-full py-4 rounded-xl text-white font-bold shadow-lg transition-all active:scale-95 disabled:bg-slate-300 ${mode === 'inbound' ? 'bg-green-600' : 'bg-orange-600'}`}>
+      <button disabled={isSubmitting || !!nameError || (matchingVariants.length > 0 && !targetItem)} className={`w-full py-4 rounded-xl text-white font-bold shadow-lg transition-all active:scale-95 disabled:bg-slate-300 ${mode === 'inbound' ? 'bg-green-600' : 'bg-orange-600'}`}>
         {isSubmitting ? <Loader className="animate-spin mx-auto" size={24}/> : `確認${mode === 'inbound' ? '入庫' : '出庫'}`}
       </button>
     </form>
@@ -1800,6 +1852,7 @@ function InventorySearch({ inventory, onSave, isDemoEnv, currentUser }) {
            const newItem = {
              partNumber: partNumber, name: name, size: cols[2], category: category, material: cols[4], spec: cols[5],
              color: cols[6], remarks: cols[7], quantity: parseInt(cols[8])||0, safetyStock: parseInt(cols[9])||5000, 
+             reservedQuantity: 0,
              photo: cols[10]||'', photos: cols[10] ? [cols[10]] : [],
              lastUpdated: new Date().toISOString(), lastEditor: currentUser.email
            };
@@ -1917,6 +1970,7 @@ function InventorySearch({ inventory, onSave, isDemoEnv, currentUser }) {
         partNumber: formPartNumber.trim(), name: formName.trim(), size: fullSize, category: categoryToSave,
         material: formMaterial, spec: formSpec, color: finalColor, remarks: formRemarks,
         quantity: parseInt(formQty)||0, safetyStock: parseInt(formSafetyStock)||5000, 
+        reservedQuantity: editingItem ? Number(editingItem.reservedQuantity || 0) : 0,
         photo: formPhotos.length > 0 ? formPhotos[0] : '', // Main thumbnail is first photo
         photos: formPhotos, // Save all photos
         lastUpdated: new Date().toISOString(), lastEditor: currentUser.email
@@ -1941,7 +1995,13 @@ function InventorySearch({ inventory, onSave, isDemoEnv, currentUser }) {
       }
 
       setIsAdding(false);
-    } catch (err) { onSave('error', '失敗'); }
+    } catch (err) {
+      console.error('庫存資料儲存失敗：', err);
+      const message = err?.code === 'permission-denied'
+        ? '權限不足：請確認此帳號已設定為倉管或管理員'
+        : (err?.message || '庫存資料儲存失敗');
+      onSave('error', message);
+    }
   };
 
   // --- Photo Actions for Modal ---

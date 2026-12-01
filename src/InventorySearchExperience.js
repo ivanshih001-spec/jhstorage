@@ -106,30 +106,26 @@ export default function InventorySearchExperience({ inventory, onEnterManage, on
         </div>
 
         <div className="inventory-preview-table-wrap">
-          <table><thead><tr><th>產品</th><th>分類／規格</th><th>顏色</th><th>備註</th><th className="is-number">現有庫存</th><th>狀態</th><th>最後更新</th><th aria-label="操作" /></tr></thead>
-            <tbody>{visibleItems.map((item) => {
+          <table><thead><tr><th>序號</th><th>圖</th><th>料號</th><th>品名</th><th>尺寸</th><th>分類</th><th>材質（規格）</th><th>顏色</th><th>備註</th><th className="is-number">庫存</th><th>狀態</th><th>最後更新</th></tr></thead>
+            <tbody>{visibleItems.map((item, index) => {
               const state = stockState(item);
               return <tr key={item.id} onClick={() => setSelectedItem(item)}>
-                <td><div className="inventory-preview-product-cell"><ProductVisual item={item} /><div><strong>{item.partNumber || '未設定料號'}</strong><span>{item.name || '未設定品名'}</span></div></div></td>
-                <td><strong>{item.category || '未分類'}</strong><span>{[item.material, item.spec, item.size].filter(Boolean).join('・') || '—'}</span></td>
-                <td>{item.color || '—'}</td><td>{item.remarks || '—'}</td>
+                <td>{index + 1}</td>
+                <td><ProductVisual item={item} /></td>
+                <td><strong>{item.partNumber || '未設定料號'}</strong></td>
+                <td><strong>{item.name || '未設定品名'}</strong></td>
+                <td>{item.size || '—'}</td>
+                <td>{item.category || '未分類'}</td>
+                <td><strong>{item.material || '—'}</strong><span>{item.spec || ''}</span></td>
+                <td>{item.color || '—'}</td>
+                <td>{item.remarks || '—'}</td>
                 <td className="is-number"><strong>{numberValue(item.quantity).toLocaleString()}</strong><span>PCS</span></td>
                 <td><span className={`inventory-preview-status ${state.key}`}><i />{state.label}</span></td>
                 <td>{item.lastUpdated ? new Date(item.lastUpdated).toLocaleString('zh-TW', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—'}</td>
-                <td><button type="button" aria-label={`查看 ${item.partNumber || item.name}`}><ChevronRight size={18} /></button></td>
               </tr>;
             })}</tbody>
           </table>
         </div>
-
-        <div className="inventory-preview-mobile-cards">{visibleItems.map((item) => {
-          const state = stockState(item);
-          return <button type="button" key={item.id} onClick={() => setSelectedItem(item)}>
-            <div className="inventory-preview-mobile-product"><ProductVisual item={item} /><div><strong>{item.partNumber || '未設定料號'}</strong><span>{item.name || '未設定品名'}</span></div><ChevronRight size={18} /></div>
-            <div className="inventory-preview-mobile-stock"><div><span>現有庫存</span><strong>{numberValue(item.quantity).toLocaleString()} <small>PCS</small></strong></div><span className={`inventory-preview-status ${state.key}`}><i />{state.label}</span></div>
-            <div className="inventory-preview-mobile-meta"><span>{[item.material, item.spec].filter(Boolean).join('・') || '未設定規格'}</span><span>{item.category || '未分類'}</span></div>
-          </button>;
-        })}</div>
 
         {visibleItems.length === 0 && <div className="inventory-preview-empty"><Search size={28} /><strong>找不到符合條件的品項</strong><span>請調整搜尋文字或篩選條件。</span></div>}
       </section>
