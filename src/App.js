@@ -1367,6 +1367,8 @@ function TransactionForm({ mode, inventory, categories, onSave, currentUser }) {
           afterQuantity = mode === 'inbound' ? beforeQuantity + qty : beforeQuantity - qty;
           transaction.update(itemRef, {
             quantity: afterQuantity,
+            // 舊庫存資料可能沒有 reservedQuantity；一併補成 0，避免安全規則讀取缺少欄位而拒絕交易。
+            reservedQuantity,
             lastUpdated: new Date().toISOString(),
             lastEditor: currentUser.email 
           });

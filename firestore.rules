@@ -34,6 +34,10 @@ service cloud.firestore {
       return hasRole(appId, 'sales');
     }
 
+    function reservedQuantity(data) {
+      return data.get('reservedQuantity', 0);
+    }
+
     match /artifacts/{appId}/public/data/user_roles/{email} {
       allow get: if signedIn()
         && (request.auth.token.email == email || isAdmin(appId));
@@ -78,15 +82,15 @@ service cloud.firestore {
           && request.resource.data.diff(resource.data).affectedKeys()
             .hasOnly(['quantity', 'reservedQuantity', 'lastUpdated', 'lastEditor'])
           && request.resource.data.quantity >= 0
-          && request.resource.data.reservedQuantity >= 0
-          && (request.resource.data.reservedQuantity <= request.resource.data.quantity
+          && reservedQuantity(request.resource.data) >= 0
+          && (reservedQuantity(request.resource.data) <= request.resource.data.quantity
             || (request.resource.data.quantity == resource.data.quantity
-              && request.resource.data.reservedQuantity <= resource.data.reservedQuantity)))
+              && reservedQuantity(request.resource.data) <= reservedQuantity(resource.data))))
         || (isSales(appId)
           && request.resource.data.diff(resource.data).affectedKeys()
             .hasOnly(['reservedQuantity', 'lastUpdated', 'lastEditor'])
-          && request.resource.data.reservedQuantity >= 0
-          && request.resource.data.reservedQuantity <= request.resource.data.quantity);
+          && reservedQuantity(request.resource.data) >= 0
+          && reservedQuantity(request.resource.data) <= request.resource.data.quantity);
     }
 
     match /artifacts/{appId}/public/data/inventory_reservations/{requestId} {
@@ -133,4 +137,3 @@ service cloud.firestore {
     }
   }
 }
-
