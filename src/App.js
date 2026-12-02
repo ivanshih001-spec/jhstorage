@@ -1775,7 +1775,12 @@ function InventorySearch({ inventory, onSave, isDemoEnv, currentUser }) {
       setSelectedIds(new Set());
       setIsDeleteMode(false);
       setShowConfirmDelete(false);
-    } catch (err) { onSave('error', '失敗'); }
+    } catch (err) {
+      console.error('刪除庫存資料失敗：', err);
+      onSave('error', err?.code === 'permission-denied'
+        ? '權限不足：請確認此帳號已設定為倉管或管理員'
+        : (err?.message || '刪除庫存資料失敗'));
+    }
   };
 
   // --- 批量修改邏輯 ---
@@ -1813,7 +1818,12 @@ function InventorySearch({ inventory, onSave, isDemoEnv, currentUser }) {
       setIsBatchEditMode(false);
       setBatchEditValues({});
       setShowConfirmBatchSave(false);
-    } catch (err) { onSave('error', '失敗'); }
+    } catch (err) {
+      console.error('批次修改庫存資料失敗：', err);
+      onSave('error', err?.code === 'permission-denied'
+        ? '權限不足：請確認此帳號已設定為倉管或管理員'
+        : (err?.message || '批次修改庫存資料失敗'));
+    }
   };
 
   // --- CSV Import (自動同步分類版 - 修正) ---

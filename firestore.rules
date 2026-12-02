@@ -38,6 +38,18 @@ service cloud.firestore {
       return data.get('reservedQuantity', 0);
     }
 
+    function validWarehouseInventory(data) {
+      return data.partNumber is string
+        && data.partNumber.size() > 0
+        && data.name is string
+        && data.name.size() > 0
+        && data.quantity is int
+        && data.quantity >= 0
+        && reservedQuantity(data) >= 0
+        && reservedQuantity(data) <= data.quantity
+        && data.lastEditor == request.auth.token.email;
+    }
+
     match /artifacts/{appId}/public/data/user_roles/{email} {
       allow get: if signedIn()
         && (request.auth.token.email == email || isAdmin(appId));
@@ -83,25 +95,17 @@ service cloud.firestore {
             'color', 'remarks', 'quantity', 'safetyStock', 'reservedQuantity',
             'photo', 'photos', 'lastUpdated', 'lastEditor'
           ])
-          && request.resource.data.partNumber is string
-          && request.resource.data.partNumber.size() > 0
-          && request.resource.data.name is string
-          && request.resource.data.name.size() > 0
-          && request.resource.data.quantity is int
-          && request.resource.data.quantity >= 0
-          && reservedQuantity(request.resource.data) >= 0
-          && reservedQuantity(request.resource.data) <= request.resource.data.quantity
-          && request.resource.data.lastEditor == request.auth.token.email);
-      allow delete: if isAdmin(appId);
+          && validWarehouseInventory(request.resource.data));
+      allow delete: if isAdmin(appId) || isWarehouse(appId);
       allow update: if isAdmin(appId)
         || (isWarehouse(appId)
           && request.resource.data.diff(resource.data).affectedKeys()
-            .hasOnly(['quantity', 'reservedQuantity', 'lastUpdated', 'lastEditor'])
-          && request.resource.data.quantity >= 0
-          && reservedQuantity(request.resource.data) >= 0
-          && (reservedQuantity(request.resource.data) <= request.resource.data.quantity
-            || (request.resource.data.quantity == resource.data.quantity
-              && reservedQuantity(request.resource.data) <= reservedQuantity(resource.data))))
+            .hasOnly([
+              'partNumber', 'name', 'size', 'category', 'material', 'spec',
+              'color', 'remarks', 'quantity', 'safetyStock', 'reservedQuantity',
+              'photo', 'photos', 'lastUpdated', 'lastEditor'
+            ])
+          && validWarehouseInventory(request.resource.data))
         || (isSales(appId)
           && request.resource.data.diff(resource.data).affectedKeys()
             .hasOnly(['reservedQuantity', 'lastUpdated', 'lastEditor'])
