@@ -164,6 +164,12 @@ const getCategoryColor = (category) => {
 // --- 工具函式：數值格式化 ---
 const formatVal = (v) => (v === undefined || v === null) ? '' : String(v);
 
+// 舊資料若尚未指定資料夾，仍依料號／品名首字顯示，確保更新後可相容。
+const getInventoryFolder = (item) => (
+  item?.folderName?.trim()
+  || (item?.partNumber?.[0] || item?.name?.[0] || '?').toUpperCase()
+);
+
 // --- 工具函式：生成產品識別字串 ---
 const getProductIdentity = (item) => {
   if (!item) return '未知產品';
@@ -944,7 +950,6 @@ export default function App() {
   const [isAuthChecking, setIsAuthChecking] = useState(true);
   const [activeTab, setActiveTab] = useState('inbound'); 
   const [inventory, setInventory] = useState([]);
-  const [categories, setCategories] = useState(DEFAULT_CATEGORIES); 
   const [userRoles, setUserRoles] = useState([]);
   const [accountDirectory, setAccountDirectory] = useState([]);
   const [rolesLoaded, setRolesLoaded] = useState(false);
@@ -1011,19 +1016,8 @@ export default function App() {
         setLoading(false);
     });
 
-    // B. 監聽分類
-    const catRef = doc(db, 'artifacts', appId, 'public', 'data', 'settings', 'categories');
-    const unsubCat = onSnapshot(catRef, (docSnap) => {
-       if (docSnap.exists()) {
-         setCategories(docSnap.data().list || ['零件', '成品']);
-       } else {
-         setDoc(catRef, { list: ['零件', '成品'] }); // 初始化
-       }
-    });
-
     return () => {
       unsubInv();
-      unsubCat();
     };
   }, [currentRole, rolesLoaded, showMsg, user]);
 
@@ -1236,9 +1230,9 @@ export default function App() {
 
         <main className="app-shell-v2-content">
           <div className="app-shell-v2-mobile-heading"><Package size={19} /><strong>{tabTitle}</strong></div>
-          {activeTab === 'inbound' && <TransactionForm mode="inbound" inventory={inventory} categories={categories} onSave={showMsg} currentUser={user} />}
-          {activeTab === 'outbound' && <TransactionForm mode="outbound" inventory={inventory} categories={categories} onSave={showMsg} currentUser={user} />}
-          {activeTab === 'search' && <InventorySearch inventory={inventory} onSave={showMsg} isDemoEnv={isDemoEnv} currentUser={user} />}
+          {activeTab === 'inbound' && <TransactionForm mode="inbound" inventory={inventory} onSave={showMsg} currentUser={user} />}
+          {activeTab === 'outbound' && <TransactionForm mode="outbound" inventory={inventory} onSave={showMsg} currentUser={user} />}
+          {activeTab === 'search' && <InventorySearch inventory={inventory} onSave={showMsg} isDemoEnv={isDemoEnv} currentUser={user} currentRole={currentRole} />}
           {activeTab === 'reservation' && <ReservationWorkspace db={db} appId={appId} inventory={inventory} currentUser={user} currentRole={currentRole} userRoles={userRoles} accountDirectory={accountDirectory} onSave={showMsg} addAuditLog={addAuditLog} createManagedAccount={createManagedAccount} updateManagedRole={updateManagedRole} removeManagedAccountFromDirectory={removeManagedAccountFromDirectory} />}
         </main>
       </div>
@@ -1263,10 +1257,9 @@ function NavButton({ active, onClick, icon, label }) {
 }
 
 // --- 入庫與出庫共用表單 ---
-function TransactionForm({ mode, inventory, categories, onSave, currentUser }) {
+function TransactionForm({ mode, inventory, onSave, currentUser }) {
   const [formPartNumber, setFormPartNumber] = useState(''); 
   const [selectedAttr, setSelectedAttr] = useState({ size: '', category: '', material: '', spec: '', color: '', remarks: '' });
-  const [managedCategories, setManagedCategories] = useState(categories);
   const [quantity, setQuantity] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [nameError, setNameError] = useState('');
@@ -1281,41 +1274,16 @@ function TransactionForm({ mode, inventory, categories, onSave, currentUser }) {
       .sort((a, b) => a.localeCompare(b, 'zh-Hant', { numeric: true }))
   ), [inventory]);
 
-  useEffect(() => {
-    let isCancelled = false;
-    const folder = (matchingVariants[0]?.partNumber?.[0] || '').toUpperCase();
-    const variantCategories = matchingVariants.map((item) => item.category).filter(Boolean);
-
-    if (!folder) {
-      setManagedCategories(Array.from(new Set([...categories, ...variantCategories])));
-      return undefined;
-    }
-
-    getDoc(doc(db, 'artifacts', appId, 'public', 'data', 'settings', `categories_${folder}`))
-      .then((snapshot) => {
-        if (isCancelled) return;
-        const folderCategories = snapshot.exists() ? (snapshot.data().list || []) : [];
-        setManagedCategories(Array.from(new Set([...categories, ...folderCategories, ...variantCategories])).filter(Boolean));
-      })
-      .catch((error) => {
-        console.error(`讀取 ${folder} 分類管理失敗：`, error);
-        if (!isCancelled) setManagedCategories(Array.from(new Set([...categories, ...variantCategories])).filter(Boolean));
-      });
-
-    return () => { isCancelled = true; };
-  }, [categories, matchingVariants]);
-
   const options = useMemo(() => {
     return {
       sizes: [...new Set(matchingVariants.map(i => i.size || ''))],
-      categories: managedCategories,
-      materials: [...new Set(matchingVariants.map(i => i.material))],
+      categories: [...new Set(matchingVariants.map(i => i.category || ''))],
+      materials: [...new Set(matchingVariants.map(i => i.material || ''))],
       specs: [...new Set(matchingVariants.map(i => i.spec || ''))],
-      colors: [...new Set(inventory.map(i => i.color).filter(Boolean))]
-        .sort((a, b) => a.localeCompare(b, 'zh-Hant', { numeric: true })),
+      colors: [...new Set(matchingVariants.map(i => i.color || ''))],
       remarks: [...new Set(matchingVariants.map(i => i.remarks || ''))]
     };
-  }, [inventory, managedCategories, matchingVariants]);
+  }, [matchingVariants]);
 
   const targetItem = useMemo(() => {
     return matchingVariants.find(i => 
@@ -1586,7 +1554,7 @@ function TransactionForm({ mode, inventory, categories, onSave, currentUser }) {
 }
 
 // --- 庫存查詢頁面 (合併功能版) ---
-function InventorySearch({ inventory, onSave, isDemoEnv, currentUser }) {
+function InventorySearch({ inventory, onSave, isDemoEnv, currentUser, currentRole }) {
   const [currentFolder, setCurrentFolder] = useState(null);
   const [globalSearch, setGlobalSearch] = useState('');
   const [previewImages, setPreviewImages] = useState(null); // Updated: support multiple images
@@ -1594,8 +1562,11 @@ function InventorySearch({ inventory, onSave, isDemoEnv, currentUser }) {
   const [showPwdModal, setShowPwdModal] = useState(false); 
   const [showLogModal, setShowLogModal] = useState(false); 
   const [showCatManager, setShowCatManager] = useState(false); 
+  const [showFolderModal, setShowFolderModal] = useState(false);
+  const [newFolderName, setNewFolderName] = useState('');
   const [isSuperAdmin, setIsSuperAdmin] = useState(false); 
   const [categories, setCategories] = useState(DEFAULT_CATEGORIES); // 本地分類狀態
+  const [customFolders, setCustomFolders] = useState([]);
 
   // 排序設定 (預設無)
   const [sortConfig, setSortConfig] = useState({ key: null, direction: 'asc' });
@@ -1626,6 +1597,8 @@ function InventorySearch({ inventory, onSave, isDemoEnv, currentUser }) {
   // 批量操作
   const [isDeleteMode, setIsDeleteMode] = useState(false);
   const [isBatchEditMode, setIsBatchEditMode] = useState(false);
+  const [isMoveMode, setIsMoveMode] = useState(false);
+  const [moveTargetFolder, setMoveTargetFolder] = useState('');
   const [selectedIds, setSelectedIds] = useState(new Set());
   const [showConfirmDelete, setShowConfirmDelete] = useState(false);
   const [showConfirmBatchSave, setShowConfirmBatchSave] = useState(false);
@@ -1651,17 +1624,22 @@ function InventorySearch({ inventory, onSave, isDemoEnv, currentUser }) {
   const [colorMode, setColorMode] = useState('black'); 
   const [customColorVal, setCustomColorVal] = useState('');
 
-  // 1. 資料夾分類邏輯 (使用料號首字)
-  const folders = useMemo(() => {
-    const map = {};
-    inventory.forEach(item => {
-      // 優先使用料號首字，若無料號則用品名
-      const key = (item.partNumber?.[0] || item.name?.[0] || '?').toUpperCase();
-      if (!map[key]) map[key] = 0;
-      map[key]++;
+  useEffect(() => {
+    const folderRef = collection(db, 'artifacts', appId, 'public', 'data', 'inventory_folders');
+    return onSnapshot(folderRef, (snapshot) => {
+      setCustomFolders(snapshot.docs.map((folderDoc) => ({ id: folderDoc.id, ...folderDoc.data() })));
+    }, (error) => {
+      console.error('讀取自訂資料夾失敗：', error);
+      setCustomFolders([]);
     });
-    return Object.keys(map).sort();
-  }, [inventory]);
+  }, []);
+
+  // 1. 資料夾分類邏輯：自訂資料夾與舊資料首字分類並存
+  const folders = useMemo(() => {
+    const names = new Set(customFolders.map((folder) => folder.name?.trim()).filter(Boolean));
+    inventory.forEach((item) => names.add(getInventoryFolder(item)));
+    return [...names].sort((a, b) => a.localeCompare(b, 'zh-Hant', { numeric: true }));
+  }, [customFolders, inventory]);
 
   // 2. 清單內容 & 排序
   const displayItems = useMemo(() => {
@@ -1673,10 +1651,7 @@ function InventorySearch({ inventory, onSave, isDemoEnv, currentUser }) {
         item.name?.toLowerCase().includes(globalSearch.toLowerCase())
       );
     } else if (currentFolder) {
-      list = list.filter(item => {
-        const key = (item.partNumber?.[0] || item.name?.[0] || '?').toUpperCase();
-        return key === currentFolder;
-      });
+      list = list.filter(item => getInventoryFolder(item) === currentFolder);
     } else {
       return [];
     }
@@ -1740,6 +1715,7 @@ function InventorySearch({ inventory, onSave, isDemoEnv, currentUser }) {
       setIsEditMode(false); // 關閉不需要密碼
       setIsDeleteMode(false); 
       setIsBatchEditMode(false);
+      setIsMoveMode(false);
       setBatchEditValues({});
       setIsSuperAdmin(false);
     } else {
@@ -1753,7 +1729,7 @@ function InventorySearch({ inventory, onSave, isDemoEnv, currentUser }) {
   };
 
   // --- 批量刪除邏輯 ---
-  const toggleDeleteMode = () => { setIsDeleteMode(!isDeleteMode); setIsBatchEditMode(false); setSelectedIds(new Set()); };
+  const toggleDeleteMode = () => { setIsDeleteMode(!isDeleteMode); setIsBatchEditMode(false); setIsMoveMode(false); setSelectedIds(new Set()); };
   const handleSelect = (id) => { const s = new Set(selectedIds); if(s.has(id)) s.delete(id); else s.add(id); setSelectedIds(s); };
   const handleSelectAll = () => { setSelectedIds(selectedIds.size === displayItems.length ? new Set() : new Set(displayItems.map(i => i.id))); };
 
@@ -1792,6 +1768,7 @@ function InventorySearch({ inventory, onSave, isDemoEnv, currentUser }) {
       setBatchEditValues(initialValues);
       setIsBatchEditMode(true);
       setIsDeleteMode(false);
+      setIsMoveMode(false);
     }
   };
   const handleBatchChange = (id, field, value) => { setBatchEditValues(prev => ({ ...prev, [id]: { ...prev[id], [field]: value } })); };
@@ -1806,7 +1783,15 @@ function InventorySearch({ inventory, onSave, isDemoEnv, currentUser }) {
       const original = inventory.find(i => i.id === id);
       const diff = getDiff(original, data);
       if (diff) {
-        batch.update(ref, { ...data, quantity: parseInt(data.quantity)||0, lastUpdated: new Date().toISOString(), lastEditor: currentUser.email });
+        const payload = {
+          partNumber: data.partNumber || '', name: data.name || '', size: data.size || '', category: data.category || '',
+          material: data.material || '', spec: data.spec || '', color: data.color || '', remarks: data.remarks || '',
+          quantity: parseInt(data.quantity) || 0, safetyStock: parseInt(data.safetyStock) || 5000,
+          reservedQuantity: Number(data.reservedQuantity || 0), photo: data.photo || '',
+          photos: Array.isArray(data.photos) ? data.photos : (data.photo ? [data.photo] : []),
+          folderName: getInventoryFolder(data), lastUpdated: new Date().toISOString(), lastEditor: currentUser.email
+        };
+        batch.update(ref, payload);
         logs.push({ item: data, diff });
         count++;
       }
@@ -1823,6 +1808,78 @@ function InventorySearch({ inventory, onSave, isDemoEnv, currentUser }) {
       onSave('error', err?.code === 'permission-denied'
         ? '權限不足：請確認此帳號已設定為倉管或管理員'
         : (err?.message || '批次修改庫存資料失敗'));
+    }
+  };
+
+  const handleCreateFolder = async (event) => {
+    event.preventDefault();
+    const name = newFolderName.trim();
+    if (!name) return onSave('error', '請輸入資料夾名稱');
+    if (name.length > 30) return onSave('error', '資料夾名稱最多 30 個字');
+    if (name.includes('/')) return onSave('error', '資料夾名稱不可包含斜線');
+    if (folders.some((folder) => folder.toLocaleLowerCase() === name.toLocaleLowerCase())) {
+      return onSave('error', '已有同名資料夾');
+    }
+    try {
+      await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'inventory_folders'), {
+        name, createdAt: new Date().toISOString(), createdBy: currentUser.email
+      });
+      setNewFolderName('');
+      setShowFolderModal(false);
+      onSave('success', `已新增資料夾「${name}」`);
+    } catch (error) {
+      console.error('新增資料夾失敗：', error);
+      onSave('error', error?.code === 'permission-denied' ? '權限不足：只有倉管或管理員可新增資料夾' : (error?.message || '新增資料夾失敗'));
+    }
+  };
+
+  const handleDeleteFolder = async (folderName) => {
+    if (currentRole !== 'admin' || !isSuperAdmin) {
+      return onSave('error', '只有最高管理員可刪除資料夾');
+    }
+    if (inventory.some((item) => getInventoryFolder(item) === folderName)) {
+      return onSave('error', '資料夾內仍有品項，請先搬遷後再刪除');
+    }
+    const folderRecord = customFolders.find((folder) => folder.name === folderName);
+    if (!folderRecord) return onSave('error', '此資料夾已不存在');
+    if (!window.confirm(`確定刪除空資料夾「${folderName}」？`)) return;
+    try {
+      await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'inventory_folders', folderRecord.id));
+      if (currentFolder === folderName) setCurrentFolder(null);
+      onSave('success', `已刪除資料夾「${folderName}」`);
+    } catch (error) {
+      console.error('刪除資料夾失敗：', error);
+      onSave('error', error?.code === 'permission-denied' ? '權限不足：只有最高管理員可刪除資料夾' : (error?.message || '刪除資料夾失敗'));
+    }
+  };
+
+  const toggleMoveMode = () => {
+    setIsMoveMode(!isMoveMode);
+    setIsDeleteMode(false);
+    setIsBatchEditMode(false);
+    setSelectedIds(new Set());
+    setMoveTargetFolder(folders.find((folder) => folder !== currentFolder) || '');
+  };
+
+  const executeMoveItems = async () => {
+    if (!selectedIds.size || !moveTargetFolder) return;
+    const batch = writeBatch(db);
+    selectedIds.forEach((id) => {
+      batch.update(doc(db, 'artifacts', appId, 'public', 'data', 'inventory', id), {
+        folderName: moveTargetFolder,
+        lastUpdated: new Date().toISOString(),
+        lastEditor: currentUser.email
+      });
+    });
+    try {
+      await batch.commit();
+      await addAuditLog('搬遷', `${selectedIds.size} 筆庫存資料`, `搬遷至資料夾：${moveTargetFolder}`, currentUser.email);
+      onSave('success', `已搬遷 ${selectedIds.size} 筆至「${moveTargetFolder}」`);
+      setSelectedIds(new Set());
+      setIsMoveMode(false);
+    } catch (error) {
+      console.error('搬遷資料失敗：', error);
+      onSave('error', error?.code === 'permission-denied' ? '權限不足：請確認此帳號已設定為倉管或管理員' : (error?.message || '搬遷資料失敗'));
     }
   };
 
@@ -1863,6 +1920,7 @@ function InventorySearch({ inventory, onSave, isDemoEnv, currentUser }) {
              partNumber: partNumber, name: name, size: cols[2], category: category, material: cols[4], spec: cols[5],
              color: cols[6], remarks: cols[7], quantity: parseInt(cols[8])||0, safetyStock: parseInt(cols[9])||5000, 
              reservedQuantity: 0,
+             folderName: folderKey,
              photo: cols[10]||'', photos: cols[10] ? [cols[10]] : [],
              lastUpdated: new Date().toISOString(), lastEditor: currentUser.email
            };
@@ -1981,6 +2039,7 @@ function InventorySearch({ inventory, onSave, isDemoEnv, currentUser }) {
         material: formMaterial, spec: formSpec, color: finalColor, remarks: formRemarks,
         quantity: parseInt(formQty)||0, safetyStock: parseInt(formSafetyStock)||5000, 
         reservedQuantity: editingItem ? Number(editingItem.reservedQuantity || 0) : 0,
+        folderName: editingItem ? getInventoryFolder(editingItem) : (currentFolder || (formPartNumber.trim()?.[0] || formName.trim()?.[0] || '?').toUpperCase()),
         photo: formPhotos.length > 0 ? formPhotos[0] : '', // Main thumbnail is first photo
         photos: formPhotos, // Save all photos
         lastUpdated: new Date().toISOString(), lastEditor: currentUser.email
@@ -2074,6 +2133,7 @@ function InventorySearch({ inventory, onSave, isDemoEnv, currentUser }) {
         {showPwdModal && <PasswordModal onClose={() => setShowPwdModal(false)} onSuccess={handlePasswordSuccess} />}
         <InventorySearchExperience
           inventory={inventory}
+          folderNames={folders}
           onEnterManage={toggleEditMode}
           onExport={(items) => exportToCSV(items, '庫存資料')}
         />
@@ -2087,6 +2147,15 @@ function InventorySearch({ inventory, onSave, isDemoEnv, currentUser }) {
       {showPwdModal && <PasswordModal onClose={() => setShowPwdModal(false)} onSuccess={handlePasswordSuccess} />}
       {showLogModal && <AuditLogModal onClose={() => setShowLogModal(false)} />}
       {showCatManager && <CategoryManagerModal categories={categories} folder={currentFolder} onClose={() => setShowCatManager(false)} />}
+      {showFolderModal && (
+        <div className="fixed inset-0 bg-black/60 z-[70] flex items-center justify-center p-4 backdrop-blur-sm">
+          <form onSubmit={handleCreateFolder} className="bg-white w-full max-w-sm p-6 rounded-2xl shadow-2xl space-y-4">
+            <div className="flex justify-between border-b pb-3"><h3 className="font-bold text-lg">新增資料夾</h3><button type="button" onClick={()=>setShowFolderModal(false)}><X/></button></div>
+            <div><label className="text-xs font-bold text-slate-500">資料夾名稱</label><input autoFocus value={newFolderName} onChange={(event)=>setNewFolderName(event.target.value)} maxLength={30} className="w-full p-3 border rounded-lg mt-1" placeholder="例如：AB 系列、特殊零件" /></div>
+            <button className="w-full bg-indigo-600 text-white py-3 rounded-xl font-bold">新增資料夾</button>
+          </form>
+        </div>
+      )}
       
       {showConfirmDelete && <ConfirmModal title="確認刪除？" content={`刪除 ${selectedIds.size} 筆`} onCancel={() => setShowConfirmDelete(false)} onConfirm={executeBatchDelete} />}
       {showConfirmBatchSave && <ConfirmModal title="確認儲存？" content="確認更新清單" onCancel={() => setShowConfirmBatchSave(false)} onConfirm={executeBatchSave} confirmColor="bg-indigo-600" confirmText="儲存" />}
@@ -2101,6 +2170,7 @@ function InventorySearch({ inventory, onSave, isDemoEnv, currentUser }) {
             <button onClick={toggleEditMode} className={`flex gap-1 text-xs px-3 py-1.5 rounded-full ${isEditMode?'bg-orange-100 text-orange-600':'bg-slate-100'}`}>{isEditMode?<Unlock size={14}/>:<Lock size={14}/>} {isEditMode?(isSuperAdmin?'超級':'編輯'):'檢視'}</button>
             {isEditMode && <>
                <button onClick={()=>openAddModal(null)} className="bg-indigo-600 text-white p-1.5 px-3 rounded-lg text-xs font-bold flex gap-1 shadow-sm active:scale-95"><PlusCircle size={14}/> 新增</button>
+               {!currentFolder && !globalSearch && <button onClick={()=>setShowFolderModal(true)} className="bg-emerald-600 text-white p-1.5 px-3 rounded-lg text-xs font-bold flex gap-1"><FolderOpen size={14}/> 新增資料夾</button>}
                {isSuperAdmin && <button onClick={()=>setShowLogModal(true)} className="bg-purple-600 text-white p-1.5 px-3 rounded-lg text-xs font-bold flex gap-1"><History size={14}/> 紀錄</button>}
                
                {/* 只有在進入特定資料夾時才顯示分類管理 */}
@@ -2110,6 +2180,7 @@ function InventorySearch({ inventory, onSave, isDemoEnv, currentUser }) {
 
                {!isBatchEditMode && <button onClick={toggleBatchEditMode} className="bg-blue-50 text-blue-600 p-1.5 px-3 rounded-lg text-xs font-bold flex gap-1"><Pencil size={14}/> 批次修改</button>}
                {isBatchEditMode && <button onClick={()=>setShowConfirmBatchSave(true)} className="bg-indigo-600 text-white p-1.5 px-3 rounded-lg text-xs font-bold flex gap-1"><Save size={14}/> 儲存</button>}
+               {currentFolder && !globalSearch && !isBatchEditMode && <button onClick={toggleMoveMode} className={`p-1.5 px-3 rounded-lg text-xs font-bold flex gap-1 ${isMoveMode?'bg-emerald-600 text-white':'bg-emerald-50 text-emerald-700'}`}><FolderOpen size={14}/> {isMoveMode?'取消搬遷':'搬遷'}</button>}
                <div className="relative"><input type="file" multiple accept="image/*" onChange={handleBatchImageUpload} className="absolute inset-0 opacity-0 cursor-pointer"/><button className="text-pink-600 bg-pink-50 p-1.5 px-3 rounded-lg text-xs font-bold flex gap-1 pointer-events-none"><ImageIcon size={14}/> 批次圖片</button></div>
                <button onClick={toggleDeleteMode} className={`p-1.5 px-3 rounded-lg text-xs font-bold flex gap-1 ${isDeleteMode?'bg-red-600 text-white':'bg-red-50 text-red-600'}`}><Trash size={14}/> {isDeleteMode?'取消':'刪除'}</button>
             </>}
@@ -2122,28 +2193,29 @@ function InventorySearch({ inventory, onSave, isDemoEnv, currentUser }) {
       {!currentFolder && !globalSearch ? (
          <div className="grid grid-cols-3 md:grid-cols-6 gap-4">
             {folders.map(f => (
-               <button key={f} onClick={()=>setCurrentFolder(f)} className="bg-white p-4 rounded-xl shadow-sm border flex flex-col items-center hover:bg-indigo-50 transition-colors">
+               <div key={f} className="relative bg-white rounded-xl shadow-sm border hover:bg-indigo-50 transition-colors">
+               <button onClick={()=>setCurrentFolder(f)} className="w-full p-4 flex flex-col items-center">
                   <FolderOpen size={32} className="text-blue-400 mb-2"/>
                   <span className="font-bold text-lg text-slate-700">{f}</span>
                   {/* 數量計算邏輯 */}
                   <span className="text-xs bg-slate-100 px-2 py-0.5 rounded text-slate-500 mt-1">
-                     {inventory.filter(i => {
-                        const key = (i.partNumber?.[0] || i.name?.[0] || '?').toUpperCase();
-                        return key === f;
-                     }).length} 項目
+                     {inventory.filter(i => getInventoryFolder(i) === f).length} 項目
                   </span>
                </button>
+               {currentRole === 'admin' && isSuperAdmin && customFolders.some((folder) => folder.name === f) && <button type="button" onClick={()=>handleDeleteFolder(f)} className="absolute top-2 right-2 p-1.5 rounded-full bg-red-50 text-red-600 hover:bg-red-100" title="刪除空資料夾"><Trash size={14}/></button>}
+               </div>
             ))}
+            <button onClick={()=>setShowFolderModal(true)} className="bg-emerald-50 p-4 rounded-xl border-2 border-dashed border-emerald-200 flex flex-col items-center justify-center text-emerald-700 hover:bg-emerald-100"><PlusCircle size={30} className="mb-2"/><span className="font-bold">新增資料夾</span></button>
          </div>
       ) : (
         <div className="bg-white rounded-xl shadow-sm border overflow-hidden relative">
-           {(isDeleteMode || isBatchEditMode) && <div className={`absolute top-0 left-0 right-0 p-2 z-10 flex justify-between ${isDeleteMode?'bg-red-50 text-red-700':'bg-blue-50 text-blue-700'}`}><span className="text-sm font-bold ml-2">{isDeleteMode?`選取 ${selectedIds.size} 筆`:'批次修改模式'}</span><button onClick={isDeleteMode?toggleDeleteMode:toggleBatchEditMode} className="bg-white px-3 py-1 rounded shadow-sm text-xs">取消</button>{isDeleteMode && <button onClick={()=>setShowConfirmDelete(true)} disabled={!selectedIds.size} className="bg-red-600 text-white px-3 py-1 rounded text-xs shadow-sm ml-2">刪除</button>}</div>}
-           <div className={`p-3 border-b flex justify-between ${isEditMode?'bg-orange-50':'bg-blue-50'} ${(isDeleteMode||isBatchEditMode)?'mt-10':''}`}><h3 className="font-bold flex gap-2"><FolderOpen size={16}/> {globalSearch ? '搜尋結果' : `${currentFolder} 類別清單`}</h3><span className="text-xs">共 {displayItems.length} 筆</span></div>
+           {(isDeleteMode || isBatchEditMode || isMoveMode) && <div className={`absolute top-0 left-0 right-0 p-2 z-10 flex items-center justify-between gap-2 ${isDeleteMode?'bg-red-50 text-red-700':isMoveMode?'bg-emerald-50 text-emerald-800':'bg-blue-50 text-blue-700'}`}><span className="text-sm font-bold ml-2">{isDeleteMode?`選取 ${selectedIds.size} 筆`:isMoveMode?`已選取 ${selectedIds.size} 筆`:'批次修改模式'}</span>{isMoveMode && <div className="flex items-center gap-2 ml-auto"><select value={moveTargetFolder} onChange={(event)=>setMoveTargetFolder(event.target.value)} className="border rounded px-2 py-1 text-xs bg-white"><option value="">選擇目的資料夾</option>{folders.filter((folder)=>folder!==currentFolder).map((folder)=><option key={folder} value={folder}>{folder}</option>)}</select><button onClick={executeMoveItems} disabled={!selectedIds.size || !moveTargetFolder} className="bg-emerald-600 disabled:bg-slate-300 text-white px-3 py-1 rounded text-xs">確認搬遷</button></div>}<button onClick={isDeleteMode?toggleDeleteMode:isMoveMode?toggleMoveMode:toggleBatchEditMode} className="bg-white px-3 py-1 rounded shadow-sm text-xs">取消</button>{isDeleteMode && <button onClick={()=>setShowConfirmDelete(true)} disabled={!selectedIds.size} className="bg-red-600 text-white px-3 py-1 rounded text-xs shadow-sm">刪除</button>}</div>}
+           <div className={`p-3 border-b flex justify-between ${isEditMode?'bg-orange-50':'bg-blue-50'} ${(isDeleteMode||isBatchEditMode||isMoveMode)?'mt-10':''}`}><h3 className="font-bold flex gap-2"><FolderOpen size={16}/> {globalSearch ? '搜尋結果' : `${currentFolder} 類別清單`}</h3><span className="text-xs">共 {displayItems.length} 筆</span></div>
            <div className="overflow-auto max-h-[75vh]">
              <table className="w-full text-left text-xs sm:text-sm">
                <thead className="bg-slate-50 font-semibold border-b sticky top-0 z-10 shadow-sm">
                  <tr>
-                   {isDeleteMode && <th className="p-2 w-10 text-center"><button onClick={handleSelectAll}><CheckSquare size={16}/></button></th>}
+                   {(isDeleteMode || isMoveMode) && <th className="p-2 w-10 text-center"><button onClick={handleSelectAll}><CheckSquare size={16}/></button></th>}
                    {['序號','圖'].map(h=><th key={h} className={`p-2 bg-slate-50 ${h==='圖'?'w-14':''}`}>{h}</th>)}
                    {['料號','品名'].map(h=><SortHeader key={h} label={h} sortKey={h==='料號'?'partNumber':'name'} />)}
                    <th className="p-2 whitespace-nowrap bg-slate-50">尺寸</th> 
@@ -2153,7 +2225,7 @@ function InventorySearch({ inventory, onSave, isDemoEnv, currentUser }) {
                    <th className="p-2 whitespace-nowrap bg-slate-50">備註</th>
                    <th className="p-2 whitespace-nowrap text-right bg-slate-50">庫存</th>
                    {isEditMode && <SortHeader label="更新時間" sortKey="lastUpdated" />}
-                   {isEditMode && !isDeleteMode && !isBatchEditMode && <th className="p-2 text-center bg-slate-50">操作</th>}
+                   {isEditMode && !isDeleteMode && !isBatchEditMode && !isMoveMode && <th className="p-2 text-center bg-slate-50">操作</th>}
                  </tr>
                </thead>
                <tbody className="divide-y">
@@ -2169,7 +2241,7 @@ function InventorySearch({ inventory, onSave, isDemoEnv, currentUser }) {
 
                    return (
                      <tr key={item.id} className={`hover:bg-slate-50 ${selectedIds.has(item.id)?'bg-red-50':''}`}>
-                       {isDeleteMode && <td className="p-2 text-center"><input type="checkbox" checked={selectedIds.has(item.id)} onChange={()=>handleSelect(item.id)} className="w-4 h-4"/></td>}
+                       {(isDeleteMode || isMoveMode) && <td className="p-2 text-center"><input type="checkbox" checked={selectedIds.has(item.id)} onChange={()=>handleSelect(item.id)} className="w-4 h-4"/></td>}
                        <td className="p-2 text-center text-slate-400">{idx+1}</td>
                        <td className="p-2"><div className="w-10 h-10 bg-white border rounded flex items-center justify-center cursor-pointer" onClick={()=>!isBatchEditMode&&setPreviewImages(allImages)}>{thumb?<img src={thumb} alt="" className="w-full h-full object-contain"/>:<ImageIcon size={16} className="text-slate-300"/>}</div></td>
                        {isBatchEditMode ? (
@@ -2198,7 +2270,7 @@ function InventorySearch({ inventory, onSave, isDemoEnv, currentUser }) {
                           </>
                        )}
                        {isEditMode && <td className="p-2 text-xs text-slate-400 whitespace-nowrap">{formatTime(item.lastUpdated)}</td>}
-                       {isEditMode && !isDeleteMode && !isBatchEditMode && <td className="p-2 flex justify-center"><button onClick={()=>openAddModal(item)} className="p-1 text-slate-400 hover:text-indigo-600"><Edit size={14}/></button></td>}
+                       {isEditMode && !isDeleteMode && !isBatchEditMode && !isMoveMode && <td className="p-2 flex justify-center"><button onClick={()=>openAddModal(item)} className="p-1 text-slate-400 hover:text-indigo-600"><Edit size={14}/></button></td>}
                      </tr>
                    )
                  })}

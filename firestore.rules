@@ -93,7 +93,7 @@ service cloud.firestore {
           && request.resource.data.keys().hasOnly([
             'partNumber', 'name', 'size', 'category', 'material', 'spec',
             'color', 'remarks', 'quantity', 'safetyStock', 'reservedQuantity',
-            'photo', 'photos', 'lastUpdated', 'lastEditor'
+            'photo', 'photos', 'folderName', 'lastUpdated', 'lastEditor'
           ])
           && validWarehouseInventory(request.resource.data));
       allow delete: if isAdmin(appId) || isWarehouse(appId);
@@ -103,7 +103,7 @@ service cloud.firestore {
             .hasOnly([
               'partNumber', 'name', 'size', 'category', 'material', 'spec',
               'color', 'remarks', 'quantity', 'safetyStock', 'reservedQuantity',
-              'photo', 'photos', 'lastUpdated', 'lastEditor'
+              'photo', 'photos', 'folderName', 'lastUpdated', 'lastEditor'
             ])
           && validWarehouseInventory(request.resource.data))
         || (isSales(appId)
@@ -134,7 +134,24 @@ service cloud.firestore {
 
     match /artifacts/{appId}/public/data/settings/{settingId} {
       allow read: if hasActiveRole(appId);
-      allow write: if isAdmin(appId);
+      allow create, update: if isAdmin(appId)
+        || (isWarehouse(appId)
+          && settingId.matches('^categories_.+')
+          && request.resource.data.keys().hasOnly(['list'])
+          && request.resource.data.list is list);
+      allow delete: if isAdmin(appId);
+    }
+
+    match /artifacts/{appId}/public/data/inventory_folders/{folderId} {
+      allow read: if hasActiveRole(appId);
+      allow create: if (isAdmin(appId) || isWarehouse(appId))
+        && request.resource.data.keys().hasOnly(['name', 'createdAt', 'createdBy'])
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0
+        && request.resource.data.name.size() <= 30
+        && request.resource.data.createdBy == request.auth.token.email;
+      allow update: if false;
+      allow delete: if isAdmin(appId);
     }
 
     match /artifacts/{appId}/public/data/audit_logs/{logId} {

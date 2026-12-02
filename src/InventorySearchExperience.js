@@ -19,7 +19,7 @@ function numberValue(value) {
 }
 
 function itemFolder(item) {
-  return (item.partNumber?.[0] || item.name?.[0] || '其他').toUpperCase();
+  return item.folderName?.trim() || (item.partNumber?.[0] || item.name?.[0] || '其他').toUpperCase();
 }
 
 function stockState(item) {
@@ -38,8 +38,8 @@ function ProductVisual({ item, large = false }) {
   return <div className={`inventory-preview-product-mark ${large ? 'is-large' : ''}`} aria-hidden="true"><Package size={large ? 34 : 22} /></div>;
 }
 
-export default function InventorySearchExperience({ inventory, onEnterManage, onExport }) {
-  const folders = useMemo(() => [...new Set(inventory.map(itemFolder))].sort((a, b) => a.localeCompare(b, 'zh-Hant', { numeric: true })), [inventory]);
+export default function InventorySearchExperience({ inventory, folderNames = [], onEnterManage, onExport }) {
+  const folders = useMemo(() => [...new Set([...folderNames, ...inventory.map(itemFolder)])].sort((a, b) => a.localeCompare(b, 'zh-Hant', { numeric: true })), [folderNames, inventory]);
   const categories = useMemo(() => [...new Set(inventory.map((item) => item.category).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'zh-Hant')), [inventory]);
   const [folder, setFolder] = useState('');
   const [query, setQuery] = useState('');
