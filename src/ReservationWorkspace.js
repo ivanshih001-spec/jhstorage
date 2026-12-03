@@ -74,6 +74,7 @@ export default function ReservationWorkspace({
   createManagedAccount,
   updateManagedRole,
   removeManagedAccountFromDirectory,
+  onInventoryRefresh,
 }) {
   const canApprove = currentRole === 'warehouse' || currentRole === 'admin';
   const canManageRoles = currentRole === 'admin';
@@ -229,6 +230,7 @@ export default function ReservationWorkspace({
       });
 
       await addAuditLog('庫存暫提', requestNumber, `${customerName.trim()}；${cart.length} 項，共 ${cartTotal} PCS`, currentUser.email);
+      await onInventoryRefresh({ silent: true }).catch(() => {});
       setCart([]);
       setCustomerName('');
       setExpectedShipDate('');
@@ -321,6 +323,7 @@ export default function ReservationWorkspace({
       if (nextStatus !== 'deleted') {
         await addAuditLog(auditAction, request.requestNumber, `${request.customerName}；${request.lines?.length || 0} 項；申請人 ${request.requestedByEmail || '—'}`, currentUser.email);
       }
+      await onInventoryRefresh({ silent: true }).catch(() => {});
       onSave('success', `${request.requestNumber} 已${actionLabels[nextStatus]}`);
     } catch (error) {
       console.error(error);
@@ -561,4 +564,3 @@ export default function ReservationWorkspace({
     </div>
   );
 }
-

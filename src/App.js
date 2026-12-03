@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import InventorySearchExperience from './InventorySearchExperience';
 import ReservationWorkspace from './ReservationWorkspace';
 import './AppShellV2.css';
@@ -20,6 +20,9 @@ import {
   limit,
   getDoc,
   getDocs,
+  getDocsFromCache,
+  getDocsFromServer,
+  where,
   runTransaction
 } from 'firebase/firestore';
 import { 
@@ -108,6 +111,10 @@ const appId = typeof __app_id !== 'undefined' ? __app_id : 'inventory-master-sys
 const ADMIN_PWD_HASH = "ODM1NQ=="; // 8355
 const SUPER_ADMIN_PWD_HASH = "MDYwNQ=="; // 0605
 const DEFAULT_CATEGORIES = ['零件', '成品'];
+const INVENTORY_SYNC_META_KEY = 'jhstorage_inventory_sync_v1';
+const INVENTORY_FULL_SYNC_INTERVAL = 24 * 60 * 60 * 1000;
+const INVENTORY_INCREMENTAL_SYNC_INTERVAL = 5 * 60 * 1000;
+const INVENTORY_SYNC_OVERLAP = 10 * 60 * 1000;
 
 // --- 工具函式：簡化 Email 顯示 ---
 const formatUserName = (email) => {
@@ -163,6 +170,10 @@ const getCategoryColor = (category) => {
 
 // --- 工具函式：數值格式化 ---
 const formatVal = (v) => (v === undefined || v === null) ? '' : String(v);
+
+const getUniqueVariantValues = (variants, field) => (
+  [...new Set(variants.map((item) => item[field] || ''))]
+);
 
 // 舊資料若尚未指定資料夾，仍依料號／品名首字顯示，確保更新後可相容。
 const getInventoryFolder = (item) => (
@@ -955,6 +966,7 @@ export default function App() {
   const [rolesLoaded, setRolesLoaded] = useState(false);
   const [, setLoading] = useState(true);
   const [notification, setNotification] = useState(null);
+  const inventoryRefreshPromiseRef = useRef(null);
   const currentRoleProfile = userRoles.find((profile) => profile.email?.toLowerCase() === user?.email?.toLowerCase() && profile.uid === user?.uid && profile.active !== false);
   const currentRole = currentRoleProfile?.role || '';
   const showMsg = useCallback((type, text) => {
@@ -1000,26 +1012,125 @@ export default function App() {
     }, { merge: true }).catch((error) => console.error('Account directory sync failed:', error));
   }, [user]);
 
-  // 2. 角色確認後才監聽庫存與分類。跨分頁由 Firestore 持久快取共用連線與資料。
-  useEffect(() => {
+  // 2. 庫存改採「本機快取 + 增量同步」，避免每次連線都重新讀取整個庫存集合。
+  const refreshInventory = useCallback(async ({ forceFull = false, silent = true } = {}) => {
     if (!user || !rolesLoaded || !currentRole) return undefined;
+    if (inventoryRefreshPromiseRef.current) return inventoryRefreshPromiseRef.current;
 
-    // A. 監聽庫存
+    const syncStartedAt = new Date().toISOString();
     const inventoryRef = collection(db, 'artifacts', appId, 'public', 'data', 'inventory');
-    const unsubInv = onSnapshot(inventoryRef, (snapshot) => {
-        const items = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+    const deletionRef = collection(db, 'artifacts', appId, 'public', 'data', 'inventory_deletions');
+
+    const task = (async () => {
+      let syncMeta = {};
+      try {
+        syncMeta = JSON.parse(localStorage.getItem(INVENTORY_SYNC_META_KEY) || '{}');
+      } catch (error) {
+        console.warn('庫存同步紀錄格式錯誤，將重新完整同步：', error);
+      }
+
+      const lastFullSyncMs = syncMeta.lastFullSyncAt ? new Date(syncMeta.lastFullSyncAt).getTime() : 0;
+      const lastSyncMs = syncMeta.lastSyncAt ? new Date(syncMeta.lastSyncAt).getTime() : 0;
+      const needsFullSync = forceFull
+        || !syncMeta.lastSyncAt
+        || !Number.isFinite(lastSyncMs)
+        || !Number.isFinite(lastFullSyncMs)
+        || Date.now() - lastFullSyncMs >= INVENTORY_FULL_SYNC_INTERVAL;
+
+      if (needsFullSync) {
+        const snapshot = await getDocsFromServer(inventoryRef);
+        const items = snapshot.docs.map((inventoryDoc) => ({ id: inventoryDoc.id, ...inventoryDoc.data() }));
         setInventory(items.sort(sortInventoryItems));
-        setLoading(false);
-    }, (err) => {
-        console.error(err);
-        if (err.code === 'permission-denied') showMsg('error', '權限不足：請確認 Firebase 規則');
-        setLoading(false);
+        syncMeta.lastFullSyncAt = syncStartedAt;
+        syncMeta.deletedIds = [];
+      } else {
+        const incrementalSince = new Date(Math.max(0, lastSyncMs - INVENTORY_SYNC_OVERLAP)).toISOString();
+        const changedQuery = query(inventoryRef, where('lastUpdated', '>', incrementalSince));
+        const deletedQuery = query(deletionRef, where('deletedAt', '>', incrementalSince));
+        const [changedSnapshot, deletedSnapshot] = await Promise.all([
+          getDocsFromServer(changedQuery),
+          getDocsFromServer(deletedQuery),
+        ]);
+        const changedItems = changedSnapshot.docs.map((inventoryDoc) => ({ id: inventoryDoc.id, ...inventoryDoc.data() }));
+        const newlyDeletedIds = new Set(deletedSnapshot.docs.map((deletionDoc) => deletionDoc.data().itemId).filter(Boolean));
+        const deletedIds = new Set([
+          ...(Array.isArray(syncMeta.deletedIds) ? syncMeta.deletedIds : []),
+          ...newlyDeletedIds,
+        ]);
+
+        if (changedItems.length > 0 || newlyDeletedIds.size > 0) {
+          setInventory((previousItems) => {
+            const itemMap = new Map(previousItems.map((item) => [item.id, item]));
+            changedItems.forEach((item) => itemMap.set(item.id, item));
+            deletedIds.forEach((itemId) => itemMap.delete(itemId));
+            return [...itemMap.values()].sort(sortInventoryItems);
+          });
+        }
+        syncMeta.deletedIds = [...deletedIds].slice(-5000);
+      }
+
+      syncMeta.lastSyncAt = syncStartedAt;
+      localStorage.setItem(INVENTORY_SYNC_META_KEY, JSON.stringify(syncMeta));
+      setLoading(false);
+    })().catch((error) => {
+      console.error('庫存同步失敗：', error);
+      if (!silent) {
+        const isQuotaError = error?.code === 'resource-exhausted' || /quota exceeded/i.test(error?.message || '');
+        showMsg('error', isQuotaError
+          ? 'Firebase 免費讀取額度已用完，目前先顯示本機快取資料；額度重置後會自動同步。'
+          : (error?.code === 'permission-denied' ? '權限不足：請確認 Firebase 規則' : '庫存同步失敗'));
+      }
+      setLoading(false);
+      throw error;
+    }).finally(() => {
+      inventoryRefreshPromiseRef.current = null;
     });
 
-    return () => {
-      unsubInv();
-    };
+    inventoryRefreshPromiseRef.current = task;
+    return task;
   }, [currentRole, rolesLoaded, showMsg, user]);
+
+  useEffect(() => {
+    if (!user || !rolesLoaded || !currentRole) return undefined;
+    let cancelled = false;
+    const inventoryRef = collection(db, 'artifacts', appId, 'public', 'data', 'inventory');
+
+    getDocsFromCache(inventoryRef).then((snapshot) => {
+      if (cancelled) return;
+      let deletedIds = new Set();
+      try {
+        const syncMeta = JSON.parse(localStorage.getItem(INVENTORY_SYNC_META_KEY) || '{}');
+        deletedIds = new Set(Array.isArray(syncMeta.deletedIds) ? syncMeta.deletedIds : []);
+      } catch (error) {
+        console.warn('無法讀取本機刪除同步紀錄：', error);
+      }
+      const cachedItems = snapshot.docs
+        .map((inventoryDoc) => ({ id: inventoryDoc.id, ...inventoryDoc.data() }))
+        .filter((item) => !deletedIds.has(item.id));
+      if (cachedItems.length > 0) setInventory(cachedItems.sort(sortInventoryItems));
+      refreshInventory({ forceFull: cachedItems.length === 0, silent: false }).catch(() => {});
+    }).catch((error) => {
+      console.warn('無法讀取本機庫存快取：', error);
+      if (!cancelled) refreshInventory({ forceFull: true, silent: false }).catch(() => {});
+    });
+
+    return () => { cancelled = true; };
+  }, [currentRole, refreshInventory, rolesLoaded, user]);
+
+  useEffect(() => {
+    if (!user || !rolesLoaded || !currentRole) return undefined;
+    const syncIfVisible = () => {
+      if (document.visibilityState === 'visible') refreshInventory({ silent: true }).catch(() => {});
+    };
+    const intervalId = window.setInterval(syncIfVisible, INVENTORY_INCREMENTAL_SYNC_INTERVAL);
+    window.addEventListener('focus', syncIfVisible);
+    document.addEventListener('visibilitychange', syncIfVisible);
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', syncIfVisible);
+      document.removeEventListener('visibilitychange', syncIfVisible);
+    };
+  }, [currentRole, refreshInventory, rolesLoaded, user]);
 
   // 3. 每位使用者只讀取自己的角色；管理員確認身分後再載入完整名單。
   useEffect(() => {
@@ -1230,10 +1341,10 @@ export default function App() {
 
         <main className="app-shell-v2-content">
           <div className="app-shell-v2-mobile-heading"><Package size={19} /><strong>{tabTitle}</strong></div>
-          {activeTab === 'inbound' && <TransactionForm mode="inbound" inventory={inventory} onSave={showMsg} currentUser={user} />}
-          {activeTab === 'outbound' && <TransactionForm mode="outbound" inventory={inventory} onSave={showMsg} currentUser={user} />}
-          {activeTab === 'search' && <InventorySearch inventory={inventory} onSave={showMsg} isDemoEnv={isDemoEnv} currentUser={user} currentRole={currentRole} />}
-          {activeTab === 'reservation' && <ReservationWorkspace db={db} appId={appId} inventory={inventory} currentUser={user} currentRole={currentRole} userRoles={userRoles} accountDirectory={accountDirectory} onSave={showMsg} addAuditLog={addAuditLog} createManagedAccount={createManagedAccount} updateManagedRole={updateManagedRole} removeManagedAccountFromDirectory={removeManagedAccountFromDirectory} />}
+          {activeTab === 'inbound' && <TransactionForm mode="inbound" inventory={inventory} onSave={showMsg} currentUser={user} onInventoryRefresh={refreshInventory} />}
+          {activeTab === 'outbound' && <TransactionForm mode="outbound" inventory={inventory} onSave={showMsg} currentUser={user} onInventoryRefresh={refreshInventory} />}
+          {activeTab === 'search' && <InventorySearch inventory={inventory} onSave={showMsg} isDemoEnv={isDemoEnv} currentUser={user} currentRole={currentRole} onInventoryRefresh={refreshInventory} />}
+          {activeTab === 'reservation' && <ReservationWorkspace db={db} appId={appId} inventory={inventory} currentUser={user} currentRole={currentRole} userRoles={userRoles} accountDirectory={accountDirectory} onSave={showMsg} addAuditLog={addAuditLog} createManagedAccount={createManagedAccount} updateManagedRole={updateManagedRole} removeManagedAccountFromDirectory={removeManagedAccountFromDirectory} onInventoryRefresh={refreshInventory} />}
         </main>
       </div>
 
@@ -1257,7 +1368,7 @@ function NavButton({ active, onClick, icon, label }) {
 }
 
 // --- 入庫與出庫共用表單 ---
-function TransactionForm({ mode, inventory, onSave, currentUser }) {
+function TransactionForm({ mode, inventory, onSave, currentUser, onInventoryRefresh }) {
   const [formPartNumber, setFormPartNumber] = useState(''); 
   const [selectedAttr, setSelectedAttr] = useState({ size: '', category: '', material: '', spec: '', color: '', remarks: '' });
   const [quantity, setQuantity] = useState('');
@@ -1275,31 +1386,51 @@ function TransactionForm({ mode, inventory, onSave, currentUser }) {
   ), [inventory]);
 
   const options = useMemo(() => {
+    const sizeVariants = selectedAttr.size
+      ? matchingVariants.filter((item) => (item.size || '') === selectedAttr.size)
+      : matchingVariants;
+    const categoryVariants = selectedAttr.category
+      ? sizeVariants.filter((item) => (item.category || '') === selectedAttr.category)
+      : sizeVariants;
+    const materialVariants = selectedAttr.material
+      ? categoryVariants.filter((item) => (item.material || '') === selectedAttr.material)
+      : categoryVariants;
+    const specVariants = selectedAttr.spec
+      ? materialVariants.filter((item) => (item.spec || '') === selectedAttr.spec)
+      : materialVariants;
+    const colorVariants = selectedAttr.color
+      ? specVariants.filter((item) => (item.color || '') === selectedAttr.color)
+      : specVariants;
+
     return {
-      sizes: [...new Set(matchingVariants.map(i => i.size || ''))],
-      categories: [...new Set(matchingVariants.map(i => i.category || ''))],
-      materials: [...new Set(matchingVariants.map(i => i.material || ''))],
-      specs: [...new Set(matchingVariants.map(i => i.spec || ''))],
-      colors: [...new Set(matchingVariants.map(i => i.color || ''))],
-      remarks: [...new Set(matchingVariants.map(i => i.remarks || ''))]
+      sizes: getUniqueVariantValues(matchingVariants, 'size'),
+      categories: getUniqueVariantValues(sizeVariants, 'category'),
+      materials: getUniqueVariantValues(categoryVariants, 'material'),
+      specs: getUniqueVariantValues(materialVariants, 'spec'),
+      colors: getUniqueVariantValues(specVariants, 'color'),
+      remarks: getUniqueVariantValues(colorVariants, 'remarks')
     };
-  }, [matchingVariants]);
+  }, [matchingVariants, selectedAttr]);
 
   const targetItem = useMemo(() => {
     return matchingVariants.find(i => 
       (i.size || '') === selectedAttr.size &&
-      i.category === selectedAttr.category &&
-      i.material === selectedAttr.material &&
+      (i.category || '') === selectedAttr.category &&
+      (i.material || '') === selectedAttr.material &&
       (i.spec || '') === selectedAttr.spec &&
-      i.color === selectedAttr.color &&
+      (i.color || '') === selectedAttr.color &&
       (i.remarks || '') === selectedAttr.remarks
     );
   }, [matchingVariants, selectedAttr]);
 
   const representativePhoto = useMemo(() => {
+    const selectedFields = ['size', 'category', 'material', 'spec', 'color', 'remarks'];
+    const selectedVariants = matchingVariants.filter((item) => selectedFields.every((field) => (
+      !selectedAttr[field] || (item[field] || '') === selectedAttr[field]
+    )));
     const candidates = targetItem
       ? [targetItem, ...matchingVariants.filter(item => item.id !== targetItem.id)]
-      : matchingVariants;
+      : (selectedVariants.length > 0 ? selectedVariants : matchingVariants);
 
     for (const item of candidates) {
       const photoFromList = Array.isArray(item.photos) ? item.photos.find(Boolean) : '';
@@ -1308,7 +1439,7 @@ function TransactionForm({ mode, inventory, onSave, currentUser }) {
     }
 
     return '';
-  }, [matchingVariants, targetItem]);
+  }, [matchingVariants, selectedAttr, targetItem]);
 
   const handlePartNumberChange = (val) => {
     setFormPartNumber(val);
@@ -1325,16 +1456,18 @@ function TransactionForm({ mode, inventory, onSave, currentUser }) {
 
   useEffect(() => {
     if (matchingVariants.length > 0) {
-      const variantCategories = [...new Set(matchingVariants.map(i => i.category).filter(Boolean))];
-      const variantColors = [...new Set(matchingVariants.map(i => i.color).filter(Boolean))];
-      setSelectedAttr(prev => ({
-        size: options.sizes.length === 1 ? options.sizes[0] : prev.size,
-        category: variantCategories.length === 1 ? variantCategories[0] : prev.category,
-        material: options.materials.length === 1 ? options.materials[0] : prev.material,
-        spec: options.specs.length === 1 ? options.specs[0] : prev.spec,
-        color: variantColors.length === 1 ? variantColors[0] : prev.color,
-        remarks: options.remarks.length === 1 ? options.remarks[0] : prev.remarks,
-      }));
+      setSelectedAttr((prev) => {
+        const next = { ...prev };
+        const optionKeyByField = {
+          size: 'sizes', category: 'categories', material: 'materials',
+          spec: 'specs', color: 'colors', remarks: 'remarks'
+        };
+        ['size', 'category', 'material', 'spec', 'color', 'remarks'].forEach((field) => {
+          const values = options[optionKeyByField[field]] || [];
+          if (!values.includes(next[field])) next[field] = values.length === 1 ? values[0] : '';
+        });
+        return Object.keys(next).every((field) => next[field] === prev[field]) ? prev : next;
+      });
     }
   }, [matchingVariants, options]);
 
@@ -1383,6 +1516,7 @@ function TransactionForm({ mode, inventory, onSave, currentUser }) {
             `庫存: ${beforeQuantity} -> ${afterQuantity} (變動: ${qty})`, 
             currentUser.email
         );
+        onInventoryRefresh({ silent: true }).catch(() => {});
         
         onSave('success', `已${mode === 'inbound' ? '入庫' : '出庫'}並更新庫存`);
         setQuantity(''); 
@@ -1393,14 +1527,25 @@ function TransactionForm({ mode, inventory, onSave, currentUser }) {
       }
     } catch (err) {
       console.error(err);
-      onSave('error', err.message || '操作失敗');
+      const isQuotaError = err?.code === 'resource-exhausted'
+        || /quota exceeded/i.test(err?.message || '');
+      onSave('error', isQuotaError
+        ? 'Firebase 免費讀取額度已用完，暫時無法更新庫存。請稍後再試或聯絡管理員升級方案。'
+        : (err.message || '操作失敗'));
     } finally {
       setIsSubmitting(false);
     }
   };
 
   const handleAttrChange = (field, val) => {
-    setSelectedAttr(prev => ({ ...prev, [field]: val }));
+    const fieldOrder = ['size', 'category', 'material', 'spec', 'color', 'remarks'];
+    setSelectedAttr((prev) => {
+      const next = { ...prev, [field]: val };
+      fieldOrder.slice(fieldOrder.indexOf(field) + 1).forEach((laterField) => {
+        next[laterField] = '';
+      });
+      return next;
+    });
   };
 
   return (
@@ -1554,7 +1699,7 @@ function TransactionForm({ mode, inventory, onSave, currentUser }) {
 }
 
 // --- 庫存查詢頁面 (合併功能版) ---
-function InventorySearch({ inventory, onSave, isDemoEnv, currentUser, currentRole }) {
+function InventorySearch({ inventory, onSave, isDemoEnv, currentUser, currentRole, onInventoryRefresh }) {
   const [currentFolder, setCurrentFolder] = useState(null);
   const [globalSearch, setGlobalSearch] = useState('');
   const [previewImages, setPreviewImages] = useState(null); // Updated: support multiple images
@@ -1735,19 +1880,28 @@ function InventorySearch({ inventory, onSave, isDemoEnv, currentUser, currentRol
 
   const executeBatchDelete = async () => {
     if (selectedIds.size === 0) return;
-    const batch = writeBatch(db);
-    let count = 0;
+    const idsToDelete = [...selectedIds];
     const deletedItems = [];
-    selectedIds.forEach(id => {
+    idsToDelete.forEach(id => {
        const item = inventory.find(i => i.id === id);
        if (item) deletedItems.push(item);
-       batch.delete(doc(db, 'artifacts', appId, 'public', 'data', 'inventory', id));
-       count++;
     });
     try {
-      await batch.commit();
+      for (let start = 0; start < idsToDelete.length; start += 200) {
+        const batch = writeBatch(db);
+        idsToDelete.slice(start, start + 200).forEach((id) => {
+          batch.delete(doc(db, 'artifacts', appId, 'public', 'data', 'inventory', id));
+          batch.set(doc(collection(db, 'artifacts', appId, 'public', 'data', 'inventory_deletions')), {
+            itemId: id,
+            deletedAt: new Date().toISOString(),
+            deletedBy: currentUser.email,
+          });
+        });
+        await batch.commit();
+      }
       for (const item of deletedItems) await addAuditLog('刪除', getProductIdentity(item), '刪除資料', currentUser.email);
-      onSave('success', `成功刪除 ${count} 筆資料`);
+      await onInventoryRefresh({ silent: true }).catch(() => {});
+      onSave('success', `成功刪除 ${idsToDelete.length} 筆資料`);
       setSelectedIds(new Set());
       setIsDeleteMode(false);
       setShowConfirmDelete(false);
@@ -1799,6 +1953,7 @@ function InventorySearch({ inventory, onSave, isDemoEnv, currentUser, currentRol
     try {
       await batch.commit();
       for (const log of logs) await addAuditLog('批次修改', getProductIdentity(log.item), log.diff, currentUser.email);
+      await onInventoryRefresh({ silent: true }).catch(() => {});
       onSave('success', `更新 ${count} 筆`);
       setIsBatchEditMode(false);
       setBatchEditValues({});
@@ -1874,6 +2029,7 @@ function InventorySearch({ inventory, onSave, isDemoEnv, currentUser, currentRol
     try {
       await batch.commit();
       await addAuditLog('搬遷', `${selectedIds.size} 筆庫存資料`, `搬遷至資料夾：${moveTargetFolder}`, currentUser.email);
+      await onInventoryRefresh({ silent: true }).catch(() => {});
       onSave('success', `已搬遷 ${selectedIds.size} 筆至「${moveTargetFolder}」`);
       setSelectedIds(new Set());
       setIsMoveMode(false);
@@ -1952,6 +2108,7 @@ function InventorySearch({ inventory, onSave, isDemoEnv, currentUser, currentRol
             }
 
             await addAuditLog('匯入', 'CSV', `新增 ${count} 筆`, currentUser.email); 
+            await onInventoryRefresh({ silent: true }).catch(() => {});
             onSave('success', `匯入 ${count} 筆，分類已同步`); 
         } catch(e) { 
             console.error(e);
@@ -1969,7 +2126,7 @@ function InventorySearch({ inventory, onSave, isDemoEnv, currentUser, currentRol
     if (!files.length || !confirm(`匯入 ${files.length} 張圖?`)) return;
     const map = {}; inventory.forEach(i => { if(i.partNumber) { const k = i.partNumber.toLowerCase(); if(!map[k]) map[k]=[]; map[k].push(i.id); } });
     let success = 0; let processed = 0;
-    const checkDone = async () => { processed++; if (processed === files.length) { await addAuditLog('匯入', '圖片', `配對 ${success} 張`, currentUser.email); onSave('success', `配對 ${success} 張`); e.target.value = null; } };
+    const checkDone = async () => { processed++; if (processed === files.length) { await addAuditLog('匯入', '圖片', `配對 ${success} 張`, currentUser.email); await onInventoryRefresh({ silent: true }).catch(() => {}); onSave('success', `配對 ${success} 張`); e.target.value = null; } };
     files.forEach(file => {
        const name = file.name.split('.')[0].toLowerCase();
        const ids = map[name];
@@ -2063,6 +2220,7 @@ function InventorySearch({ inventory, onSave, isDemoEnv, currentUser, currentRol
          setDoc(settingsRef, { list: newList }, { merge: true }).catch(console.error);
       }
 
+      await onInventoryRefresh({ silent: true }).catch(() => {});
       setIsAdding(false);
     } catch (err) {
       console.error('庫存資料儲存失敗：', err);

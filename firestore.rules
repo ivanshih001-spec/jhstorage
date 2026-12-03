@@ -154,6 +154,17 @@ service cloud.firestore {
       allow delete: if isAdmin(appId);
     }
 
+    match /artifacts/{appId}/public/data/inventory_deletions/{deletionId} {
+      allow read: if hasActiveRole(appId);
+      allow create: if (isAdmin(appId) || isWarehouse(appId))
+        && request.resource.data.keys().hasOnly(['itemId', 'deletedAt', 'deletedBy'])
+        && request.resource.data.itemId is string
+        && request.resource.data.itemId.size() > 0
+        && request.resource.data.deletedAt is string
+        && request.resource.data.deletedBy == request.auth.token.email;
+      allow update, delete: if false;
+    }
+
     match /artifacts/{appId}/public/data/audit_logs/{logId} {
       allow read: if hasActiveRole(appId);
       allow create: if hasActiveRole(appId)
